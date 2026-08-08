@@ -1,6 +1,7 @@
 # model.py
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from transformers import BertModel
 
 
@@ -19,7 +20,9 @@ class BertMultiTaskClassifier(nn.Module):
 
     def forward(self, input_ids, attention_mask, sentiment_labels=None, warning_labels=None):
         outputs = self.bert(input_ids, attention_mask=attention_mask)
-        pooled = outputs.pooler_output  # [batch, hidden]
+        # 使用 [CLS] token 而非 pooler_output
+        # hfl/rbt3 是 RoBERTa 架构，无 NSP 任务，pooler 层是随机初始化的
+        pooled = outputs.last_hidden_state[:, 0, :]  # [batch, hidden]
         pooled = self.dropout(pooled)
         sent_logits = self.sentiment_classifier(pooled)
         warn_logits = self.warning_classifier(pooled)
@@ -32,9 +35,8 @@ class BertMultiTaskClassifier(nn.Module):
         return {'loss': loss, 'sent_logits': sent_logits, 'warn_logits': warn_logits}
 
     def focal_loss(self, logits, targets, weight=None):
-        ce_loss = nn.CrossEntropyLoss(weight=weight, reduction='none')
-        # ce_loss = nn.CrossEntropyLoss(weight=None, reduction='none')
-        ce = ce_loss(logits, targets)
+        """Focal Loss: 通过降低易分类样本的权重来聚焦难分类样本"""
+        ce = F.cross_entropy(logits, targets, weight=weight, reduction='none')
         pt = torch.exp(-ce)
         focal = (1 - pt) ** self.focal_gamma * ce
         return focal.mean()

@@ -1,7 +1,6 @@
 # data_utils.py
 import pandas as pd
 import re
-import jieba
 from sklearn.model_selection import train_test_split
 from config import Config
 
@@ -61,16 +60,17 @@ def explode_institution(df, keep_extra_cols=False):
 
 
 def preprocess_text(text, title=''):
-    """清洗 + 结巴分词（不过滤停用词）"""
+    """清洗文本：将原始文本直接传给 BERT tokenizer，不做 jieba 分词
+    BERT tokenizer 能原生处理中文，jieba 预分词会破坏字符连续性
+    """
     if not isinstance(text, str):
         text = ""
     if not isinstance(title, str):
         title = ""
     combined = title + "。" + text
-    combined = re.sub(r'[^\u4e00-\u9fa5a-zA-Z0-9]', ' ', combined)
+    # 仅做基本空白字符清洗，保留中文原文供 BERT tokenizer 处理
     combined = re.sub(r'\s+', ' ', combined).strip()
-    words = jieba.lcut(combined)
-    return ' '.join(words)
+    return combined
 
 
 def prepare_and_save_data():
