@@ -1,4 +1,4 @@
-# dataset.py
+# dataset_util.py
 import torch
 from torch.utils.data import Dataset
 from sklearn.preprocessing import LabelEncoder
@@ -11,6 +11,9 @@ conf = Config()
 
 
 class MultiTaskDataset(Dataset):
+    """多任务数据集：同时返回情感标签和预警类型标签
+    不在样本级别做 padding，由 DataLoader 的 DataCollatorWithPadding 动态处理
+    """
     def __init__(self, texts, sentiment_labels, warning_labels, tokenizer, max_len):
         self.texts = texts
         self.sentiment_labels = sentiment_labels
@@ -26,13 +29,12 @@ class MultiTaskDataset(Dataset):
         inputs = self.tokenizer(
             text,
             truncation=True,
-            padding='max_length',
+            padding=False,  # 不在此处 padding，交给 DataCollatorWithPadding 动态处理
             max_length=self.max_len,
-            return_tensors='pt'
         )
         return {
-            'input_ids': inputs['input_ids'].flatten(),
-            'attention_mask': inputs['attention_mask'].flatten(),
+            'input_ids': inputs['input_ids'],
+            'attention_mask': inputs['attention_mask'],
             'sentiment_label': torch.tensor(self.sentiment_labels[idx], dtype=torch.long),
             'warning_label': torch.tensor(self.warning_labels[idx], dtype=torch.long)
         }

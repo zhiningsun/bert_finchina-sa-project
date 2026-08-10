@@ -1,6 +1,8 @@
-# train.py
+# binary_train.py
 import torch
 import pandas as pd
+import random
+import numpy as np
 from torch.utils.data import DataLoader
 from transformers import get_linear_schedule_with_warmup
 from sklearn.preprocessing import LabelEncoder
@@ -8,23 +10,34 @@ from sklearn.metrics import classification_report, f1_score
 from tqdm import tqdm
 import time
 from torch.optim import AdamW
-from config import *
+from config import Config
 from dataset_util import MultiTaskDataset, save_encoders
 from model import BertMultiTaskClassifier
-from transformers import BertTokenizer
+from transformers import BertTokenizer, DataCollatorWithPadding
 from data_utils import merge_to_binary
-from config import Config
 
 # 加载配置
 conf = Config()
 
 
-def train_one_epoch(model, dataloader, optimizer, scheduler, device, epoch, log_interval=50):
+def set_seed(seed: int):
+    """固定随机种子，确保实验可复现"""
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+        torch.backends.cudnn.deterministic = True
+        torch.backends.cudnn.benchmark = False
+
+
+def train_one_epoch(model, dataloader, optimizer, scheduler, device, epoch, scaler=None, log_interval=50):
+    """训练一个 epoch，支持混合精度（AMP）"""
     model.train()
     total_loss = 0
     start_time = time.time()
+    use_amp = scaler is not None and device.type == 'cuda'
 
-    # tqdm 进度条
     progress_bar = tqdm(enumerate(dataloader), total=len(dataloader), desc=f"Epoch {epoch + 1}")
     for step, batch in progress_bar:
         input_ids = batch['input_ids'].to(device)
@@ -33,23 +46,31 @@ def train_one_epoch(model, dataloader, optimizer, scheduler, device, epoch, log_
         warn_labels = batch['warning_label'].to(device)
 
         optimizer.zero_grad()
-        outputs = model(input_ids, attention_mask, sentiment_labels=sent_labels, warning_labels=warn_labels)
-        loss = outputs['loss']
-        loss.backward()
-        torch.nn.utils.clip_grad_norm_(model.parameters(), conf.MAX_GRAD_NORM)
-        optimizer.step()
+        if use_amp:
+            with torch.cuda.amp.autocast():
+                outputs = model(input_ids, attention_mask, sentiment_labels=sent_labels, warning_labels=warn_labels)
+                loss = outputs['loss']
+            scaler.scale(loss).backward()
+            scaler.unscale_(optimizer)
+            torch.nn.utils.clip_grad_norm_(model.parameters(), conf.MAX_GRAD_NORM)
+            scaler.step(optimizer)
+            scaler.update()
+        else:
+            outputs = model(input_ids, attention_mask, sentiment_labels=sent_labels, warning_labels=warn_labels)
+            loss = outputs['loss']
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), conf.MAX_GRAD_NORM)
+            optimizer.step()
         scheduler.step()
 
         total_loss += loss.item()
         current_loss = total_loss / (step + 1)
 
-        # 更新进度条显示信息
         progress_bar.set_postfix({
             'loss': f"{current_loss:.4f}",
             'lr': f"{scheduler.get_last_lr()[0]:.2e}"
         })
 
-        # 每 log_interval 步打印一次详细日志
         if (step + 1) % log_interval == 0:
             elapsed = time.time() - start_time
             print(f"\n[Epoch {epoch + 1}, Step {step + 1}/{len(dataloader)}] "
@@ -62,6 +83,7 @@ def train_one_epoch(model, dataloader, optimizer, scheduler, device, epoch, log_
 
 
 def evaluate(model, dataloader, device, le_sent, le_warn, dataset_name="Validation"):
+    """评估模型，返回加权F1和宏平均F1（用于早停）"""
     model.eval()
     all_sent_preds, all_sent_trues = [], []
     all_warn_preds, all_warn_trues = [], []
@@ -82,25 +104,33 @@ def evaluate(model, dataloader, device, le_sent, le_warn, dataset_name="Validati
     print(f"{dataset_name} - Sentiment Classification")
     print(classification_report(all_sent_trues, all_sent_preds, target_names=le_sent.classes_, digits=4))
 
+    # 计算情感分类的加权F1和宏平均F1
+    weighted_f1_sent = f1_score(all_sent_trues, all_sent_preds, average='weighted')
+    macro_f1_sent = f1_score(all_sent_trues, all_sent_preds, average='macro')
+
     # 预警类型：只显示总体指标（类别太多）
-    macro_f1 = f1_score(all_warn_trues, all_warn_preds, average='macro')
-    weighted_f1 = f1_score(all_warn_trues, all_warn_preds, average='weighted')
-    print(f"{dataset_name} - Warning Type: Macro F1={macro_f1:.4f}, Weighted F1={weighted_f1:.4f}")
+    macro_f1_warn = f1_score(all_warn_trues, all_warn_preds, average='macro')
+    weighted_f1_warn = f1_score(all_warn_trues, all_warn_preds, average='weighted')
+    print(f"{dataset_name} - Warning Type: Macro F1={macro_f1_warn:.4f}, Weighted F1={weighted_f1_warn:.4f}")
     print('=' * 60)
 
-    return all_sent_preds, all_sent_trues, all_warn_preds, all_warn_trues
+    # 返回情感分类的两个F1指标（用于早停决策）
+    return weighted_f1_sent, macro_f1_sent
 
 
 def train_main():
+    # ========== 固定随机种子 ==========
+    set_seed(conf.RANDOM_SEED)
+
     print("Loading data...")
     df_train = pd.read_parquet(conf.TRAIN_EXPLODED)
     df_val = pd.read_parquet(conf.VAL_EXPLODED)
     print(f"Train samples: {len(df_train)}, Val samples: {len(df_val)}")
 
-    # ======== 新增：合并标签为二分类 ========
+    # ======== 合并标签为二分类 ========
     df_train['sentiment_level'] = df_train['sentiment_level'].apply(merge_to_binary)
     df_val['sentiment_level'] = df_val['sentiment_level'].apply(merge_to_binary)
-    # 过滤掉可能出现的 'unknown'（如果有）
+    # 过滤掉可能出现的 'unknown'
     df_train = df_train[df_train['sentiment_level'] != 'unknown']
     df_val = df_val[df_val['sentiment_level'] != 'unknown']
     print("Labels merged into binary: negative / non_negative")
@@ -123,25 +153,11 @@ def train_main():
     save_encoders(le_sent, le_warn)
     print(f"Sentiment classes: {len(le_sent.classes_)}, Warning classes: {len(le_warn.classes_)}")
 
-    # 类别权重（与类别数对齐）
-    sent_counts = df_train['sentiment_encoded'].value_counts()
-    warn_counts = df_train['warning_encoded'].value_counts()
-    # sent_weight = torch.ones(len(le_sent.classes_), dtype=torch.float).to(conf.DEVICE)
-    # warn_weight = torch.ones(len(le_warn.classes_), dtype=torch.float).to(conf.DEVICE)
-    # for idx in sent_counts.index:
-    #     sent_weight[idx] = 1.0 / sent_counts[idx]
-    # for idx in warn_counts.index:
-    #     warn_weight[idx] = 1.0 / warn_counts[idx]
-    # # 归一化（使权重均值为1）
-    # sent_weight = sent_weight / sent_weight.mean()
-    # warn_weight = warn_weight / warn_weight.mean()
-    # print("Class weights computed.")
-
     # 初始化分词器
     tokenizer = BertTokenizer.from_pretrained(conf.MODEL_NAME)
     print("Tokenizer loaded.")
 
-    # 构建 Dataset
+    # 构建 Dataset（不做 padding，交给 DataCollatorWithPadding 动态处理）
     train_dataset = MultiTaskDataset(
         df_train['processed_text'].tolist(),
         df_train['sentiment_encoded'].tolist(),
@@ -154,8 +170,13 @@ def train_main():
         df_val['warning_encoded'].tolist(),
         tokenizer, conf.MAX_LENGTH
     )
-    train_loader = DataLoader(train_dataset, batch_size=conf.BATCH_SIZE, shuffle=True)
-    val_loader = DataLoader(val_dataset, batch_size=conf.BATCH_SIZE, shuffle=False)
+
+    # 使用动态 padding collator（每个 batch 按该 batch 最长样本填充，减少计算浪费）
+    collator = DataCollatorWithPadding(tokenizer=tokenizer, padding=True)
+    train_loader = DataLoader(train_dataset, batch_size=conf.BATCH_SIZE, shuffle=True,
+                              collate_fn=collator, num_workers=4, pin_memory=True)
+    val_loader = DataLoader(val_dataset, batch_size=conf.BATCH_SIZE, shuffle=False,
+                            collate_fn=collator, num_workers=4, pin_memory=True)
     print(f"Train loader: {len(train_loader)} batches, Val loader: {len(val_loader)} batches")
 
     # 模型
@@ -163,13 +184,16 @@ def train_main():
         conf.MODEL_NAME,
         num_sentiment_classes=len(le_sent.classes_),
         num_warning_classes=len(le_warn.classes_),
-        # sentiment_weight=sent_weight,
-        # warning_weight=warn_weight,
         sentiment_weight=None,
         warning_weight=None,
         focal_gamma=conf.FOCAL_GAMMA
     ).to(conf.DEVICE)
-    print("⚠️ 警告：已禁用类别权重，仅依靠 Focal Loss 处理不平衡。")
+
+    # 启用梯度检查点以降低显存占用
+    if hasattr(model.bert, 'gradient_checkpointing_enable'):
+        model.bert.gradient_checkpointing_enable()
+        print("Gradient checkpointing enabled.")
+
     print("Model initialized.")
 
     # 优化器与调度器
@@ -180,18 +204,58 @@ def train_main():
                                                 num_training_steps=total_steps)
     print(f"Total steps: {total_steps}, Warmup steps: {warmup_steps}")
 
-    # 训练循环
+    # 混合精度 scaler（仅在 CUDA 可用时启用）
+    scaler = torch.cuda.amp.GradScaler(enabled=conf.DEVICE.type == 'cuda')
+
+    # ========== 双指标早停追踪 ==========
+    best_weighted_f1 = 0.0
+    best_macro_f1 = 0.0
+    best_epoch = 0
+    patience_counter = 0
+    PATIENCE = 2  # 连续2轮无提升则早停
+    TOLERANCE = 0.01  # 宏平均F1允许的下降幅度
+    best_model_path = 'bert_binary_best_model.pt'
+
     print("\n" + "=" * 60)
-    print("Starting training...")
+    print("Starting training with dual-metric early stopping...")
+    print(f"Early stopping patience: {PATIENCE}, Macro F1 tolerance: {TOLERANCE}")
     print("=" * 60)
 
     for epoch in range(conf.EPOCHS):
-        avg_loss = train_one_epoch(model, train_loader, optimizer, scheduler, conf.DEVICE, epoch, log_interval=50)
+        # 训练一个epoch
+        avg_loss = train_one_epoch(model, train_loader, optimizer, scheduler, conf.DEVICE, epoch, scaler=scaler, log_interval=50)
         print(f"\nEpoch {epoch + 1} finished, Avg Training Loss: {avg_loss:.4f}")
 
-        # 验证集评估
-        evaluate(model, val_loader, conf.DEVICE, le_sent, le_warn, dataset_name="Validation")
+        # 验证集评估（获取加权F1和宏平均F1）
+        weighted_f1, macro_f1 = evaluate(model, val_loader, conf.DEVICE, le_sent, le_warn, dataset_name="Validation")
 
-    # 保存模型
-    torch.save(model.state_dict(), conf.model_save_path)
-    print("\nModel saved as bert_multitask.pt")
+        # ===== 双指标早停判断 =====
+        # 条件：加权F1提升 且 宏平均F1不低于历史最佳减去容忍度
+        if weighted_f1 > best_weighted_f1 and macro_f1 >= best_macro_f1 - TOLERANCE:
+            best_weighted_f1 = weighted_f1
+            best_macro_f1 = macro_f1
+            best_epoch = epoch + 1
+            patience_counter = 0
+            # 保存当前最优模型
+            torch.save(model.state_dict(), best_model_path)
+            print(f"New best model saved at Epoch {best_epoch} with Weighted F1: {best_weighted_f1:.4f}, Macro F1: {best_macro_f1:.4f}")
+        else:
+            patience_counter += 1
+            print(f"No significant improvement for {patience_counter} epoch(s).")
+            print(f"   Current: Weighted={weighted_f1:.4f}, Macro={macro_f1:.4f}")
+            print(f"   Best: Weighted={best_weighted_f1:.4f}, Macro={best_macro_f1:.4f} (Epoch {best_epoch})")
+
+        # ===== 早停触发 =====
+        if patience_counter >= PATIENCE:
+            print(f"Early stopping triggered at Epoch {epoch + 1}. Best was Epoch {best_epoch}.")
+            break
+
+    # ========== 加载最优模型并保存为最终模型 ==========
+    print(f"\nLoading best model from Epoch {best_epoch} (Weighted F1: {best_weighted_f1:.4f}, Macro F1: {best_macro_f1:.4f})")
+    model.load_state_dict(torch.load(best_model_path))
+    torch.save(model.state_dict(), conf.model_save_path)  # 覆盖保存为最终模型
+    print(f"Final model saved as {conf.model_save_path}")
+
+
+if __name__ == "__main__":
+    train_main()
